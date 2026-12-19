@@ -1,0 +1,5 @@
+{
+  "project": [["verify"]],
+  "factory": [["python3", "-m", "unittest", "discover", "-s", ".factory/tests"]],
+  "always": [["{factory}/tools/map-check.sh", "{base}"]]
+}
