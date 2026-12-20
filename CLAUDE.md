@@ -18,5 +18,5 @@ Then read, in this order:
 
 ## Projects
 Each project is a folder with `.d/bin/cli`, `AGENTS.md` and `.company-map` (the project contract in `.company/README.md`). Add one with `python3 .company/tools/init.py --project <folder>`.
-(none yet)
+- `web/`: tiny stdlib HTTP server with a `/health` endpoint (`python3 -m web`).
 
