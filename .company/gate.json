@@ -1,0 +1,5 @@
+{
+  "project": [["verify"]],
+  "company": [["python3", "-m", "unittest", "discover", "-s", ".company/tests"]],
+  "always": [["{company}/tools/map-check.sh", "{base}"]]
+}

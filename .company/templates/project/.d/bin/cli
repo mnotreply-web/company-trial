@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Project CLI: the one interface the company (and people) use to work on this project.
+# Starter from .company/templates/project: it meets the company's project contract with no Docker.
+# Set your commands in .d/project.env. Replace this file with a richer CLI (containers, apps) whenever the project
+# needs one, keeping the contract: agent-task, verify, cleanup-hard, run from the project folder.
+# (A project with .d/compose.yaml or .d/Dockerfile is a Docker project to the merge gate.)
+set -euo pipefail
+
+[ -f .d/project.env ] || { echo "Run .d/bin/cli from the project folder (the one with .d/)." >&2; exit 1; }
+TEST='' LINT='' BUILD=''
+# shellcheck disable=SC1091
+. .d/project.env
+
+_in-worktree() { [ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]; }
+_main-dir() {  # this project's folder in the main checkout
+  local common prefix
+  common=$(git rev-parse --path-format=absolute --git-common-dir)
+  prefix=$(git rev-parse --show-prefix)
+  echo "$(dirname "$common")/${prefix%/}"
+}
+_run() { echo "\$ $1"; bash -c "$1"; }
+_worktree-add() {  # <dir> -b <new branch> | <dir> <existing branch>
+  if [ "$2" = -b ]; then git worktree add --quiet -b "$3" "$1"; else git worktree add --quiet "$1" "$2"; fi
+}
+
+## Show this help
+help() {
+  echo "usage: .d/bin/cli <command> (run from the project folder)"
+  grep -B1 -E '^[a-z][a-z-]*\(\) \{' "$0" | awk '/^## /{d=substr($0,4); next} /\(\) \{/{sub(/\(\).*/,""); printf "  %-14s %s\n", $0, d; d=""}'
+}
+
+## Where you are and what to run next
+status() {
+  if _in-worktree; then echo "worktree: branch $(git branch --show-current) (main checkout: $(_main-dir))"; else echo "main checkout"; fi
+  echo "test:  ${TEST:-<unset: set TEST in .d/project.env>}"
+  echo "lint:  ${LINT:-<none>}"
+  echo "build: ${BUILD:-<none>}"
+  echo "Next: .d/bin/cli verify"
+}
+
+## Run the tests (TEST in .d/project.env)
+test() {
+  if [ -z "$TEST" ]; then echo "TEST is not set in .d/project.env" >&2; return 1; fi
+  _run "$TEST"
+}
+
+## Run the linter (LINT in .d/project.env), if any
+lint() {
+  if [ -n "$LINT" ]; then _run "$LINT"; else echo "lint: none configured"; fi
+}
+
+## Everything that must pass before a change is done: build (if set), lint, test; ends with verify: PASS or FAIL
+verify() {
+  local failed=()
+  if [ -n "$BUILD" ]; then _run "$BUILD" || failed+=(build); fi
+  lint || failed+=(lint)
+  test || failed+=(test)
+  if [ ${#failed[@]} -eq 0 ]; then echo "verify: PASS"; else echo "verify: FAIL (${failed[*]})"; return 1; fi
+}
+
+## Create .a/<task>, a git worktree on branch <task> (new, or existing to continue it); work there, then cleanup-hard
+agent-task() {
+  local name=${1:-} path prefix wt
+  if [ -z "$name" ]; then echo "usage: .d/bin/cli agent-task <task>" >&2; return 1; fi
+  if [[ ! "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then echo "task name: lowercase letters, digits, - or _: $name" >&2; return 1; fi
+  if _in-worktree; then echo "Run agent-task from the main checkout." >&2; return 1; fi
+  path=".a/$name"
+  if [ -e "$path" ] || [ -L "$path" ]; then echo "$path already exists: cd $PWD/$path" >&2; return 1; fi
+  # git worktree add <dir> <branch> continues an existing branch; -b <task> starts a new one at HEAD
+  # (no empty arrays: macOS's bash 3.2 rejects them under set -u)
+  local args=(-b "$name")
+  if git show-ref --verify --quiet "refs/heads/$name"; then
+    echo "Branch $name exists, continuing on it."
+    args=("$name")
+  fi
+  prefix=$(git rev-parse --show-prefix)
+  mkdir -p .a
+  if [ -z "$prefix" ]; then
+    _worktree-add "$path" "${args[@]}"
+  else  # the project is a subfolder: the worktree holds the whole repo in .a/.wt/<task>, .a/<task> links to the project in it
+    wt=".a/.wt/$name"
+    _worktree-add "$wt" "${args[@]}"
+    ln -s ".wt/$name/${prefix%/}" "$path"
+  fi
+  echo "ready: cd $PWD/$path"
+  echo "When done: commit, then .d/bin/cli cleanup-hard there (keeps the branch)."
+}
+
+## Remove agent worktrees: in a worktree, just that one (its branch is kept); in the main checkout, all of them
+cleanup-hard() {
+  local main top task d
+  main=$(_main-dir)
+  if _in-worktree; then
+    top=$(git rev-parse --show-toplevel)
+    task=$(basename "$top")
+    cd "$main"
+    git worktree remove --force "$top"
+    if [ -L ".a/$task" ]; then rm ".a/$task"; fi
+    echo "cleanup-hard: removed worktree $task (branch kept). Its folder is gone: cd $main"
+    return
+  fi
+  for d in .a/* .a/.wt/*; do
+    if [ -L "$d" ]; then rm "$d"
+    elif [ -d "$d" ] && [ "$d" != .a/.wt ]; then git worktree remove --force "$d" || true
+    fi
+  done
+  git worktree prune
+  echo "cleanup-hard: done"
+}
+
+cmd=${1:-help}
+shift || true
+case $cmd in
+  help|status|test|lint|verify|agent-task|cleanup-hard) "$cmd" "$@" ;;
+  *) echo "unknown command: $cmd" >&2; help; exit 1 ;;
+esac

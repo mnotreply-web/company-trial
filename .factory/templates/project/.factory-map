@@ -1,3 +1,0 @@
-# Structural paths of this project, one regex per line, relative to this folder (see .factory/README.md).
-# A change to one of these must update docs/architecture.md in the same branch. `added:` = only new or removed files.
-^\.d/
