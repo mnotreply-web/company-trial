@@ -7,7 +7,7 @@ os.environ.setdefault("GH_TOKEN", "test-token")
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import team_lead
-from test_loop import FakeGitHub
+from test_loop import FakeGitHub, architect_passed
 
 REAL_API, REAL_MARK_DONE = team_lead.api, team_lead.mark_done
 
@@ -163,10 +163,11 @@ class Status(unittest.TestCase):
     def test_status_failure_never_fails_the_job(self):
         self.gh.add(1, "implement: x", "do it")
         self.gh.add(2, "widget", pr=True)
+        architect_passed(self.gh, 1)
         self.gh.fail.append(("PATCH", r"/issues/\d+$"))
         self.poll("PASS\nhttps://github.com/%s/pull/2" % team_lead.REPO)
         it = self.gh.items[1]
-        self.assertEqual(it["comments"], ["PASS\nhttps://github.com/%s/pull/2" % team_lead.REPO])
+        self.assertEqual(it["comments"][1:], ["PASS\nhttps://github.com/%s/pull/2" % team_lead.REPO])
         self.assertNotIn("for-human", it["labels"])
         self.assertEqual(it["reactions"], ["rocket"])
         self.assertEqual(self.gh.items[2]["labels"], {"needs-review", "round-1"})   # loop continues

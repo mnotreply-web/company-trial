@@ -1,5 +1,5 @@
 """The company is one self-contained folder (.company/): no repo-specific defaults, runs from the repo root
-wherever it was started, one instance only (old or new name).
+wherever it was started (one instance per repo: test_liveness.py).
 Run: python3 -m unittest discover -s .company/tests"""
 import importlib.util, os, re, shutil, subprocess, sys, tempfile, types, unittest
 
@@ -96,43 +96,6 @@ class RunsFromRepoRoot(unittest.TestCase):
         with open(os.path.join(COMPANY_DIR, "team_lead.py"), "rb") as f:
             import hashlib
             self.assertEqual(team_lead.file_hash(), hashlib.sha256(f.read()).hexdigest())
-
-
-class OneInstance(unittest.TestCase):
-    def matches(self, cmdline):
-        return re.search(team_lead.GUARD_RE, cmdline) is not None
-
-    def test_guard_matches_old_and_new_names(self):
-        for c in ("python3 -u watcher.py", "/usr/bin/python3 -u watcher.py", "python3 -u team_lead.py",
-                  "python3 -u .company/team_lead.py", "/opt/py/bin/python3 -u /home/max/r/.company/team_lead.py"):
-            self.assertTrue(self.matches(c), c)
-
-    def test_guard_ignores_other_processes(self):
-        for c in ("python3 -m unittest discover -s .company/tests", "vim .company/team_lead.py",
-                  "python3 -u team_lead.pyc", "python3 -u my_watcher.py.bak", "grep python3 -u team_lead.py"):
-            self.assertFalse(self.matches(c), c)
-
-    def test_main_refuses_if_another_runs(self):
-        def fake_run(cmd, **kw):
-            self.assertEqual(cmd, ["pgrep", "-f", team_lead.GUARD_RE])
-            return types.SimpleNamespace(returncode=0, stdout="%d\n4242\n" % os.getpid(), stderr="")
-        orig = team_lead.subprocess.run; team_lead.subprocess.run = fake_run
-        self.addCleanup(setattr, team_lead.subprocess, "run", orig)
-        with self.assertRaises(SystemExit) as e: team_lead.main()
-        self.assertIn("4242", str(e.exception))
-
-    def test_guard_finds_a_real_old_named_process(self):
-        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d, True)
-        open(os.path.join(d, "watcher.py"), "w").write("import time; time.sleep(30)\n")
-        exe = shutil.which("python3") or sys.executable
-        p = subprocess.Popen([exe, "-u", "watcher.py"], cwd=d)
-        self.addCleanup(p.wait); self.addCleanup(p.kill)
-        import time
-        for _ in range(50):
-            out = subprocess.run(["pgrep", "-f", team_lead.GUARD_RE], capture_output=True, text=True).stdout.split()
-            if str(p.pid) in out: break
-            time.sleep(0.1)
-        self.assertIn(str(p.pid), out)
 
 
 PROJECT = "hello" + "-python"          # spelled in two parts so this file doesn't name it either

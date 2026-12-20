@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Project CLI: the one interface the company (and people) use to work on this project.
+# Starter from .company/templates/project. Everything runs in a disposable dev container (.d/Dockerfile,
+# .d/compose.yaml); caches and state live in .d/mnt/state; each agent-task worktree is its own Compose project.
+# Settings are in .d/project.env. Grow this file as the project needs (apps, services), keeping the contract:
+# agent-task, verify, cleanup-hard, run from the project folder. Works with macOS's bash 3.2.
+set -euo pipefail
+
+[ -f .d/project.env ] || { echo "Run .d/bin/cli from the project folder (the one with .d/)." >&2; exit 1; }
+BASE_IMAGE='python:3.12-slim' TEST='' LINT=''
+# shellcheck disable=SC1091
+. .d/project.env
+
+# _next <what went wrong> <what to run next>: every failure ends with a "Next:" line, on stderr
+_next() { echo "$1" >&2; echo "Next: $2" >&2; }
+_in-worktree() { [ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]; }
+_main-dir() {  # this project's folder in the main checkout
+  local common prefix
+  common=$(git rev-parse --path-format=absolute --git-common-dir)
+  prefix=$(git rev-parse --show-prefix)
+  echo "$(dirname "$common")/${prefix%/}" | sed 's:/$::'
+}
+_valid-name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }
+
+# Compose project: <project folder name> in the main checkout, <folder>-<task> in a worktree (the gate's naming).
+FOLDER=$(basename "$(_main-dir)")
+if ! _valid-name "$FOLDER"; then
+  _next "The project folder name names the Docker project, so it must be lowercase letters, digits, - or _: $FOLDER" "rename the folder"
+  exit 1
+fi
+COMPOSE_PROJECT_NAME=$FOLDER
+if _in-worktree; then COMPOSE_PROJECT_NAME="$FOLDER-$(basename "$(git rev-parse --show-toplevel)")"; fi
+CONTAINER_USER="$(id -u):$(id -g)"   # Compose doesn't run $(...), so the cli sets it
+export COMPOSE_PROJECT_NAME BASE_IMAGE CONTAINER_USER
+IMAGE="localhost/$COMPOSE_PROJECT_NAME"
+
+_dc() { docker compose -f .d/compose.yaml --progress quiet "$@"; }
+# made by the cli, before any run or copy: if Docker creates a bind-mount source, it is root-owned on Linux
+_dirs() { mkdir -p .d/mnt/state .d/tmp; }
+_docker-ok() { docker info >/dev/null 2>&1; }
+_require-docker() {
+  if ! _docker-ok; then _next "Docker is not running (or not installed)." "start Docker, then .d/bin/cli ${1:-status}"; exit 1; fi
+}
+_image-built() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
+
+# _run-logged <command> <label> <cmd...>: one line on success; on failure the last 30 lines of .d/tmp/<command>.log
+# and the command to run next. Returns the status (callers decide whether to stop).
+_run-logged() {
+  local command=$1 label=$2 log=.d/tmp/$1.log
+  shift 2
+  _dirs
+  printf "%s... " "$label"
+  if "$@" >"$log" 2>&1; then echo "done"; return 0; fi
+  echo "failed"
+  tail -n 30 "$log"
+  _next "$label failed, see the last lines above (full log: $log)." ".d/bin/cli $command"
+  return 1
+}
+
+# run a shell command in a fresh dev container, from the project folder (failing clearly if the mount is empty)
+_in-container() {
+  _dirs
+  _dc run --rm -T dev sh -c '[ -f .d/project.env ] || { echo "The project folder is empty in the container: Docker could not bind-mount $1 (share that path with Docker)." >&2; exit 1; }; sh -c "$2"' sh "$PWD" "$1"
+}
+
+_build() { _require-docker "$1"; _run-logged "$1" "Building $IMAGE" _dc build dev; }
+
+## Show this help
+help() {
+  echo "usage: .d/bin/cli <command> (run from the project folder)"
+  grep -B1 -E '^[a-z][a-z-]*\(\) \{' "$0" | awk '/^## /{d=substr($0,4); next} /\(\) \{/{sub(/\(\).*/,""); printf "  %-14s %s\n", $0, d; d=""}'
+}
+
+## Where you are and what to run next
+status() {
+  if _in-worktree; then echo "worktree: branch $(git branch --show-current) (main checkout: $(_main-dir))"; else echo "main checkout"; fi
+  echo "docker project: $COMPOSE_PROJECT_NAME (base $BASE_IMAGE)"
+  if ! _docker-ok; then echo "docker: not running"; _next "Docker is needed for everything here." "start Docker, then .d/bin/cli status"; return 0; fi
+  if _image-built; then echo "image built: yes ($IMAGE)"; else echo "image built: no ($IMAGE)"; fi
+  echo "test: ${TEST:-<unset>}"
+  echo "lint: ${LINT:-<none>}"
+  if [ -z "$TEST" ]; then echo "Next: set TEST in .d/project.env, then .d/bin/cli verify"; else echo "Next: .d/bin/cli verify"; fi
+}
+
+_test() {
+  if [ -z "$TEST" ]; then _next "TEST is not set in .d/project.env." "set TEST, then .d/bin/cli test"; return 1; fi
+  _run-logged test "Running tests ($TEST)" _in-container "$TEST"
+}
+_lint() {
+  if [ -z "$LINT" ]; then echo "lint: none configured"; return 0; fi
+  _run-logged lint "Linting ($LINT)" _in-container "$LINT"
+}
+
+## Run the tests (TEST in .d/project.env) in a fresh container; builds the image if it is missing
+test() {
+  _require-docker test
+  if ! _image-built; then _build test || exit 1; fi
+  _test || exit 1
+}
+
+## Run the linter (LINT in .d/project.env), if any, in a fresh container
+lint() {
+  _require-docker lint
+  if ! _image-built; then _build lint || exit 1; fi
+  _lint || exit 1
+}
+
+## Everything that must pass before a change is done: build the image, then lint and test in fresh containers; ends with verify: PASS or FAIL
+verify() {
+  local failed=""
+  if [ -z "$TEST" ]; then
+    _next "TEST is not set in .d/project.env." "set TEST, then .d/bin/cli verify"
+    echo "verify: FAIL (TEST not set)"; exit 1
+  fi
+  if ! _build verify; then echo "verify: FAIL (build)"; exit 1; fi
+  _lint || failed="lint"
+  _test || failed="${failed:+$failed }test"
+  if [ -z "$failed" ]; then echo "verify: PASS"; else echo "verify: FAIL ($failed)"; exit 1; fi
+}
+
+## Create .a/<task>, a git worktree on branch <task> (new, or existing to continue it) with its own Docker project and a copy of this checkout's caches; work there, then cleanup-hard
+agent-task() {
+  local name=${1:-} path prefix wt
+  if [ -z "$name" ]; then _next "Missing task name." ".d/bin/cli agent-task <task>"; exit 1; fi
+  if ! _valid-name "$name"; then
+    _next "Task name must be lowercase letters, digits, - or _ (it names the branch and the Docker project): $name" ".d/bin/cli agent-task <valid-name>"
+    exit 1
+  fi
+  if _in-worktree; then _next "Run agent-task from the main checkout." "cd $(_main-dir)"; exit 1; fi
+  path=".a/$name"
+  if [ -e "$path" ] || [ -L "$path" ]; then _next "$path already exists." "cd $PWD/$path"; exit 1; fi
+  # git worktree add <dir> <branch> continues an existing branch; -b <task> starts a new one at HEAD
+  # (no empty arrays: macOS's bash 3.2 rejects them under set -u)
+  local args=(-b "$name")
+  if git show-ref --verify --quiet "refs/heads/$name"; then echo "Branch $name exists, continuing on it."; args=("$name"); fi
+  prefix=$(git rev-parse --show-prefix)
+  mkdir -p .a
+  if [ -z "$prefix" ]; then
+    wt=$path
+  else  # the project is a subfolder: the worktree holds the whole repo in .a/.wt/<task>, .a/<task> links to the project in it
+    wt=".a/.wt/$name"
+  fi
+  if [ "${args[0]}" = -b ]; then git worktree add --quiet -b "$name" "$wt"; else git worktree add --quiet "$wt" "$name"; fi
+  if [ -n "$prefix" ]; then ln -s ".wt/$name/${prefix%/}" "$path"; fi
+  _dirs
+  (cd "$path" && _dirs)
+  if [ -n "$(ls -A .d/mnt/state)" ]; then
+    _run-logged agent-task "Copying caches from the main checkout" cp -R .d/mnt/state/. "$path/.d/mnt/state/" || exit 1
+  fi
+  echo "ready: cd $PWD/$path (docker project $FOLDER-$name)"
+  echo "Next: .d/bin/cli verify there. When done: commit, then .d/bin/cli cleanup-hard there (keeps the branch)."
+}
+
+# _down <project folder> <compose project>: remove its containers, its own image and volumes (never the base image)
+_down() {
+  local proj=$2 file=$1/.d/compose.yaml
+  [ -f "$file" ] || file=.d/compose.yaml
+  _docker-ok || { echo "docker not running: kept $proj's containers and image" >&2; return 0; }
+  COMPOSE_PROJECT_NAME=$proj docker compose -f "$file" -p "$proj" --progress quiet down --rmi all --volumes --remove-orphans ||
+    { echo "docker compose down failed for $proj" >&2; return 1; }
+}
+
+# _remove-worktree <worktree top> <task>, from the main checkout: Docker resources first, then the worktree
+_remove-worktree() {
+  local top=$1 task=$2 prefix
+  prefix=$(git rev-parse --show-prefix)
+  _down "$top/${prefix%/}" "$FOLDER-$task" || return 1
+  git worktree remove --force "$top"
+  if [ -L ".a/$task" ]; then rm ".a/$task"; fi
+}
+
+## Remove agent worktrees with their containers and images: in a worktree, just that one (its branch is kept); in the main checkout, all of them and this checkout's image too (state in .d/mnt is kept)
+cleanup-hard() {
+  local main top task here status=0
+  main=$(_main-dir)
+  here=$(pwd -P)   # git lists worktrees by their physical path
+  if _in-worktree; then
+    top=$(git rev-parse --show-toplevel)
+    task=$(basename "$top")
+    cd "$main"
+    _remove-worktree "$top" "$task" || exit 1
+    echo "cleanup-hard: removed worktree $task, its containers and image (branch kept). Its folder is gone: cd $main"
+    return
+  fi
+  while IFS= read -r top; do
+    case $top in "$here/.a/"*) ;; *) continue ;; esac
+    _remove-worktree "$top" "$(basename "$top")" || status=1
+  done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
+  for top in .a/*; do if [ -L "$top" ] && [ ! -e "$top" ]; then rm "$top"; fi; done
+  git worktree prune
+  _down . "$COMPOSE_PROJECT_NAME" || status=1
+  if [ "$status" -ne 0 ]; then _next "cleanup-hard: some Docker resources were not removed (see above)." ".d/bin/cli cleanup-hard"; exit 1; fi
+  echo "cleanup-hard: done (worktree branches and .d/mnt/state kept)"
+}
+
+cmd=${1:-help}
+shift || true
+case $cmd in
+  help|status|test|lint|verify|agent-task|cleanup-hard) "$cmd" "$@" ;;
+  *) _next "unknown command: $cmd" ".d/bin/cli help"; exit 1 ;;
+esac

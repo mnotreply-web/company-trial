@@ -1,0 +1,20 @@
+# One service, used only by .d/bin/cli with `docker compose run --rm` (the cli exports the variables below).
+# It builds into the project's own tag, never ${BASE_IMAGE}, so `down --rmi all` can't delete the base image.
+services:
+  dev:
+    image: localhost/${COMPOSE_PROJECT_NAME:?}
+    build:
+      context: ..
+      dockerfile: .d/Dockerfile
+      args: [BASE_IMAGE]
+    init: true
+    # the host user, so nothing in the worktree or .d/mnt/state is root-owned
+    user: "${CONTAINER_USER:?}"
+    working_dir: /workdir
+    environment:
+      HOME: /state
+      XDG_CACHE_HOME: /state/cache
+    volumes:
+      - ../:/workdir
+      # caches and state survive the container; agent-task seeds a worktree's copy from the main checkout
+      - ./mnt/state:/state

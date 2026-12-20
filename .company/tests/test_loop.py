@@ -41,6 +41,12 @@ def drain_security(gh):
         team_lead.poll_once()
 
 
+def architect_passed(gh, n):
+    """Seed the Team Lead's architect PASS for item n's current spec, so its `implement` builds on the next poll."""
+    it = gh.items[n]
+    it["comments"].append("PASS\narchitect: fine\n\n" + team_lead.ARCH_PASS % team_lead.spec_hash(it["title"], it["body"]))
+
+
 class FakeGitHub:
     """In-memory issues/PRs; answers only the endpoints the Team Lead uses."""
     def __init__(self):
@@ -145,12 +151,13 @@ class LoopOnPR(unittest.TestCase):
         gh = self.gh
         gh.add(1, "implement: widget", "make a widget")
         gh.add(2, "widget", pr=True)          # the PR the implement run opens
+        architect_passed(gh, 1)               # test_architect covers that step
 
         # implement passes -> PR gets needs-review, round-1; answer stays on the issue
         self.poll("PASS\nhttps://github.com/%s/pull/2" % team_lead.REPO)
         self.assertEqual(self.ran[0][0], "implement: widget")
         self.assertEqual(self.pr()["labels"], {"needs-review", "round-1"})
-        self.assertEqual(len(gh.items[1]["comments"]), 1)
+        self.assertEqual(len(gh.items[1]["comments"]), 2)       # the architect PASS, then the answer
         self.assertEqual(gh.items[1]["reactions"], ["rocket"])
         self.assertEqual(self.pr()["comments"], [])
 

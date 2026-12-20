@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Project CLI: the one interface the company (and people) use to work on this project.
-# Starter from .company/templates/project: it meets the company's project contract with no Docker.
+# Test fixture (the old no-Docker template): it meets the company's project contract with no Docker.
 # Set your commands in .d/project.env. Replace this file with a richer CLI (containers, apps) whenever the project
 # needs one, keeping the contract: agent-task, verify, cleanup-hard, run from the project folder.
 # (A project with .d/compose.yaml or .d/Dockerfile is a Docker project to the merge gate.)

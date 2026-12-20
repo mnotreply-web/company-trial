@@ -18,7 +18,6 @@ flowchart LR
 
 ## Projects
 (one line per project: what it is, where its state lives)
-- **app** (`app/`): `python3 -m wordcount [FILE]` prints `lines words chars` for a file or stdin (`-`/missing); stdlib-only Python, no state (reads input, prints to stdout). Code in `app/wordcount/`, `unittest` tests in `app/tests/`, run by `.d/bin/cli verify` (`TEST` in `app/.d/project.env`).
 
 ## Company
 - **Team Lead** (`.company/team_lead.py`): the loop. See `.company/README.md`.

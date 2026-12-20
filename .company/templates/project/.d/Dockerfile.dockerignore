@@ -1,0 +1,4 @@
+# The build context is the project folder; keep worktrees, state and logs out of it.
+.a/
+.d/mnt/
+.d/tmp/

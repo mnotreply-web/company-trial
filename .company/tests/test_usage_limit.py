@@ -9,7 +9,7 @@ os.environ.setdefault("GH_TOKEN", "test-token")
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import team_lead
-from test_loop import FakeGitHub, fake_gate, drain_security
+from test_loop import FakeGitHub, architect_passed, fake_gate, drain_security
 
 UTC = timezone.utc
 T0 = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)          # a Sunday
@@ -225,6 +225,7 @@ class Pause(Base):
     def test_retry_of_implement_asks_to_continue_the_branch(self):
         self.gh.add(1, "implement: widget", "make it")
         self.gh.add(9, "widget", pr=True)                     # the draft PR the retry continues
+        architect_passed(self.gh, 1)
         self.poll(LIMIT)
         self.assertNotIn(team_lead.RETRY_HINT, self.prompts[0])
         self.poll("PASS\nhttps://github.com/%s/pull/9" % team_lead.REPO)
@@ -362,6 +363,7 @@ class Restart(Base):
         until = T0 + timedelta(hours=2)
         self.gh.add(1, "verify: older")                       # would run first if the pause were forgotten
         self.gh.add(2, "implement: widget", "make it")
+        architect_passed(self.gh, 2)
         self.gh.items[2]["comments"] += ["team-lead: still working (5 min).",
                                          "team-lead: paused, usage limit; retrying after x UTC\n\n" + marker(until, 1)]
         team_lead.restore_pause()

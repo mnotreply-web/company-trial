@@ -7,8 +7,8 @@ Contents: `team_lead.py` (the loop), `gate.py` + `gate.json` (the merge gate), `
 ## Install in a new repo
 1. Copy `.company/` to the root of the GitHub repo (stdlib Python 3.9+ and git; Docker only for projects that use it).
 2. `python3 .company/tools/init.py` (add `--founder NAME` to name the Founder in `CLAUDE.md`): creates `CLAUDE.md` (the role picker), `NOTEBOOK.md`, `docs/architecture.md` and the `.gitignore` lines, never overwriting a file. With `GH_TOKEN` set it also creates the labels and the `cto-log` and `lessons` issues; run it again with the token if you skipped that.
-3. `python3 .company/tools/init.py --project <folder>` for each project: a no-Docker `.d/bin/cli` that meets the project contract, plus `AGENTS.md` and `.company-map`. Set `TEST` (and optionally `LINT`, `BUILD`) in `<folder>/.d/project.env`, check `.d/bin/cli verify` passes there, and list the project in `CLAUDE.md` and `docs/architecture.md`.
-4. Commit and push, then `python3 .company/tools/init.py --check` (exit 1 = broken; GitHub checks need `GH_TOKEN`).
+3. `python3 .company/tools/init.py --project <folder>` for each project (folder name `^[a-z0-9][a-z0-9_-]*$`, unique across projects, not the repo root: it names the project's Compose project): a Docker `.d/bin/cli` that meets the project contract (dev image from `.d/Dockerfile`, one `.d/compose.yaml` service run with `run --rm` as the host user, state in `.d/mnt/state`, a Compose project per `agent-task` worktree), plus `AGENTS.md` and `.company-map`. Set `TEST` (and optionally `LINT`, `BASE_IMAGE`) in `<folder>/.d/project.env` and the toolchain in `.d/Dockerfile`, check `.d/bin/cli verify` passes there, and list the project in `CLAUDE.md` and `docs/architecture.md`; the project's first `implement:` issue can do these steps.
+4. Commit and push, then `python3 .company/tools/init.py --check` (exit 1 = broken; GitHub checks need `GH_TOKEN`; an issue GitHub's list doesn't show yet is looked up once more after 5 s).
 5. Start the Team Lead (below): `python3 -u .company/team_lead.py` from the repo root.
 
 Repo-specific setup (machines, base images, the CTO VM's network allowlist) goes in the repo's root `CLAUDE.md`, not here.
@@ -20,12 +20,43 @@ Repo-specific setup (machines, base images, the CTO VM's network allowlist) goes
 - **Engineers** (each `claude -p` run the Team Lead starts, from the repo root): build, verify, review and rework. One job each, in a disposable worktree. If you were started this way, you are an Engineer: skip the role question and do the task.
 
 ## Project contract
-A project is a folder in the repo that provides (`python3 .company/tools/init.py --project <folder>` creates a starter without Docker):
+A project is a folder in the repo that provides (`python3 .company/tools/init.py --project <folder>` creates a Docker starter; `--check` then needs `docker info` to work):
 - `.d/bin/cli`: the one interface to build, test, verify and run it, and `agent-task <name>` for a worktree;
 - `AGENTS.md`: how to work on it;
 - `.company-map`: its structural paths, one regex per line, relative to the project folder (`#` comments; `added:<regex>` counts only added or removed files). A change to one of them must update `docs/architecture.md` in the same branch.
 
 `.company/tools/map-check.sh [base]` reads every project's `.company-map` (those inside `.company/` are templates, not projects) plus the company's own pattern (`^\.company/(team_lead|gate)\.py$`).
+
+### The seven concepts
+The ideas matter more than the details. If you understand why each one exists, you'll know what to do in cases these rules don't cover.
+
+### 1. A project carries its whole environment
+Each project needs only Docker and bash on the host. Everything else (language runtimes, tools, the database) lives in its containers.
+*Why:* "works on my machine" disappears, and a new person, a CI runner or a sandboxed agent all get the same environment. Anything you'd have to install on the host by hand is a bug in the project.
+
+### 2. One interface: the project CLI
+`.d/bin/cli` is the only way in. It builds, tests, starts, calls and cleans up.
+*Why:* people and agents use the same commands, so what one does the other can repeat and check. When the CLI is missing something, extend the CLI; don't work round it with raw `docker compose` or one-off scripts. A workaround helps once and teaches the project nothing.
+
+### 3. The project tells you what to do next
+`status` shows what's built and running. Every failure ends with a `Next:` line naming the command to run. Output is short; full logs go to `.d/tmp`.
+*Why:* nobody should need to remember steps or read a wall of logs. An agent should recover from any failure by following the `Next:` lines. If you had to work out the next step yourself, the CLI should have told you.
+
+### 4. Containers are disposable, state isn't
+Anything worth keeping (dependency caches, the database, shell history) lives in `.d/mnt/state` on the host. Removing every container loses nothing.
+*Why:* you can always throw everything away and start again without fear, and a fresh checkout behaves exactly like an old one.
+
+### 5. Parallel work in isolated worktrees
+`agent-task <name>` gives each task its own worktree, branch, containers and fixed ports, seeded from the main checkout's caches. `cleanup-hard` removes it completely and keeps the branch.
+*Why:* several agents (or an agent and a person) can work at once without stepping on each other, and nothing they do touches the main checkout.
+
+### 6. Done means proven, the way a person would prove it
+A change is done when `verify` passes and it works from a fresh checkout with plain CLI commands. Say plainly what you didn't check.
+*Why:* passing tests in a warm environment hide missing steps. The fresh-checkout check is what catches "works only because I ran X earlier".
+
+### 7. Simple, and built to be built on
+Prefer the smallest design that reuses what exists (one `db` service shared by dev and CI, YAML anchors over copies). Propose changes with the command and output that went wrong, then the output after.
+*Why:* these projects are foundations. Every shortcut taken here is copied into every project built on top.
 
 ## CTO
 - Every new session starts on a FRESH VM (below).
@@ -47,8 +78,9 @@ Nothing on the VM carries over. Only GitHub persists: the repo, its issues, PRs 
 ## Team Lead
 - Run `git pull`.
 - Check that `GH_TOKEN` is set AND works: `curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/<owner>/<repo>/issues` must print `200`. If it is unset or prints anything else (401, 403, 404), stop and ask the Founder for a fresh token. Don't use the `gh` CLI or its stored credentials.
-- Start `python3 -u .company/team_lead.py` from the repo root as a Claude Code background Bash task (`run_in_background`) from the Founder's own interactive session, so it shows in their task list. Don't use nohup or setsid, and don't start it from a background or spare session. Run only one: it refuses to start if another Team Lead (or an old `watcher.py`) is running (`-u` so its output isn't buffered). It must print `watching ...` right away; if it doesn't, or it prints errors, tell the Founder. Leave it running.
+- Start `python3 -u .company/team_lead.py` from the repo root as a Claude Code background Bash task (`run_in_background`) from the Founder's own interactive session, so it shows in their task list. Don't use nohup or setsid, and don't start it from a background or spare session. Run one per repo: it refuses to start if a Team Lead for the same GitHub repo is already running on this machine (a lock file per repo under `~/.cache/company-team-lead/`); Team Leads of other repos may run beside it (`-u` so its output isn't buffered). It must print `watching ...` right away; if it doesn't, or it prints errors, tell the Founder. Leave it running.
 - The repo it polls is `MAILBOX_REPO`, else the GitHub repo of `git remote get-url origin`. It runs git and every Engineer from the repo root, wherever it was started.
+- **Liveness.** While idle it keeps one comment on the open `cto-log` issue, edited in place (never a new one) at most every 10 minutes: `team-lead: alive, <sha8> on main, last poll <UTC time>`. No open `cto-log` issue, no comment; paused, no edit. Best-effort: a failure is one `!! alive` log line, never a stop.
 - If it stops or your session restarts, start it again.
 - Don't close issues. Don't act on anything outside the issues.
 - For tasks on a project branch, work the project's way: `git fetch origin <branch>:<branch>`, then `.d/bin/cli agent-task <branch>` from the project folder (setup is included), run the task in `.a/<branch>`, push only if the issue says so, then `.d/bin/cli cleanup-hard` there.
@@ -60,7 +92,13 @@ Nothing on the VM carries over. Only GitHub persists: the repo, its issues, PRs 
 - Before every job the Team Lead runs `git pull --ff-only origin main`, so docs and scripts are current. A merged change to `.company/team_lead.py` reloads itself between jobs once its compile check and tests pass; if they fail, the old code keeps running and a `for-human` issue says why. It only reloads when the checkout is on `main` and `.company/team_lead.py` + `.company/tests/` match `origin/main` exactly (the tests come from the same tree as the new code, so they can't vet it; being on main is what does), so a PR branch a job left checked out never runs as the Team Lead.
 - Issues labelled `for-human` are notes for the Founder; the Team Lead skips them.
 - Issue status (GitHub's `status` field, a public preview) is visible state, written best-effort, never read for decisions. When an issue job starts the Team Lead sets it to `In progress`; once the answer, timeout or error is posted, `In review` (waiting for the CTO to check). It writes only those two, never overwrites a human's `Done`, `Not planned` or `Duplicate`, never retries, and a failure is one `!! status` log line per process, never a failed job. The rocket stays the "handled" marker, added after the job ends: only a rocket (or `for-human`) makes the Team Lead skip an issue. PRs get no status.
-- `implement: <short title>` (feature description in the body): an Engineer builds it test-first in a worktree and opens a draft PR. That starts **the loop**, which lives on the PR, not in new issues: the Team Lead labels the PR `needs-review` + `round-1`; a failed review relabels it `needs-rework` + `round-(n+1)` (rework reads the last review comment), and a passing rework labels it `needs-review` again. The Team Lead removes the trigger label before each run and posts each answer as a PR comment. A passing review is followed by **the security review** (below, its own step, label `needs-security`, same round), then **the merge gate** (below); only a gate PASS (or 3 failed rounds, or a step that could not run) labels the PR `for-human` for the Founder.
+- `architect: <short title>` (a spec in the body): a design review before anyone builds it, review only (no files, branches, issues or labels changed). Reply: PASS/FAIL plus must-fix/should-fix with reasons; it reads the code the spec changes first and always asks whether a smaller design does the job. No loop step follows.
+- **Architect first** (only issues whose kind is exactly `implement`; `review:`, `status:`, other issues and PR labels are unchanged): every `implement:` issue gets the `architect:` review of its spec before the build, one run per poll, with no human step in between. The spec hash is sha256 of the title plus the raw body (`\r\n` -> `\n`, outer whitespace stripped), before any retry hint or note. State is only the Team Lead's own comments, so a pause, restart or reload changes nothing.
+  - A Team Lead comment with `<!-- team-lead:architect PASS h=<hash> -->` for the current hash: the build runs, and that whole PASS comment (read back from GitHub) is its notes. A marker from any other login, or for an older hash, doesn't count; editing the spec means a new review.
+  - Else the architect runs (and only it) this poll. PASS: the answer with the marker, no rocket, status stays `In progress`; the next poll builds. FAIL or no verdict: the answer, `for-human`, `In review`, no rocket; removing `for-human` reviews the current spec again. Stopped: as today (rocket, `In review`), nothing built. Timeout or error: as today (`for-human`, rocket). Usage limit: the pause below; the retry runs the architect again.
+  - **Skip line**: only an exact whole line `architect: skip (<reason>)` in the issue body (never a comment), outside code fences, HTML comments and `>` quotes. The build runs at once and the Team Lead posts `team-lead: architect skipped: <reason>` (once per spec hash), so a skip is always visible. It can't be authenticated: Engineers inherit the Team Lead's environment, so give it only a scoped or sandboxed token, so nothing an Engineer can write on GitHub (a comment, a body edit, a marker) is an authenticated signal; the skip line and the PASS marker are visible conventions, not security.
+- `implement: <short title>` (feature description in the body): after the architect step (above), an Engineer builds it test-first in a worktree and opens a draft PR. That starts **the loop**, which lives on the PR, not in new issues: the Team Lead labels the PR `needs-review` + `round-1`; a failed review relabels it `needs-rework` + `round-(n+1)` (rework reads the last review comment), and a passing rework labels it `needs-review` again. The Team Lead removes the trigger label before each run and posts each answer as a PR comment. A passing review is followed by **the security review** (below, its own step, label `needs-security`, same round), then **the merge gate** (below); only a gate PASS (or 3 failed rounds, or a step that could not run) labels the PR `for-human` for the Founder.
+- **Stop counts only from this run**: `stop` comments posted before a run started (issue or PR) are ignored.
 - **Usage limit** (hitting it is not a verdict): a run whose whole output (at most 3 lines) is the Claude CLI's limit message (`You've hit your ... limit`, `You're out of extra usage`, `Claude AI usage limit reached`) gets no verdict, no rocket, no relabel and no round change; a PR gets its trigger label and `round-N` back. The Team Lead posts `team-lead: paused, usage limit; retrying after <time> UTC` with a `<!-- team-lead:pause until=... hit=k -->` marker (reset time read from the message in its time zone, plus 2 min; 30 min if it can't be read) and pauses: no other jobs, no heartbeats, no self-reload. The marker survives a restart. While paused, `stop` (or closing) the paused item ends the pause (`team-lead: stopped while paused`; the PR loses its trigger label, an issue gets the rocket). After the pause the same item runs first, with its current title, body and labels (an `implement` retry is told to continue an existing branch or draft PR). The 3rd limit stop in a row on one item is `FAIL` + `for-human`. The security review step is a run like any other: a limit there pauses, and the PR gets `needs-security` and its round back.
 - anything else: handled by an Engineer (`claude -p`) with all tools (shell, Docker, web), no permission prompts, 1-hour limit; the Team Lead posts a "still working" comment every 5 minutes. To stop a task early, comment `stop` on its issue or close it.
 - **Limits count run time, not sleep.** Every time limit (the 1-hour job limit, the gate's 30 minutes) and every heartbeat uses `time.monotonic()`, which stops while the host sleeps or the VM is paused; when the wall clock jumps more than 2 min past run time, the Team Lead posts `team-lead: host was asleep ~N min; not counted toward the limit.` once and prints a `!!` line.
@@ -111,3 +149,5 @@ A new session should start at a finished task, never halfway through one. Before
 
 ## Changelog
 - 2026-12-19: this folder was renamed from `.factory/` (each project's map file is now `.company-map`). After that merge the Founder stops the old Team Lead and starts `python3 -u .company/team_lead.py` by hand.
+- 2026-12-20: one Team Lead per GitHub repo (a lock file, not a machine-wide process check), an `alive` comment on the `cto-log` issue, and `init.py --check` looks once more for just-created issues. A running Team Lead picks this up by its normal reload.
+- 2026-12-20: every `implement:` issue gets an `architect:` review of its spec first (skip only with a visible `architect: skip (<reason>)` line in the body); an old `stop` on an issue no longer kills a new run. Picked up by the normal reload; an open `implement:` issue without a rocket gets its review on the next poll.

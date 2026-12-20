@@ -1,2 +1,5 @@
 # agent worktrees (.d/bin/cli agent-task)
 .a/
+# container state and caches, command logs
+.d/mnt/
+.d/tmp/

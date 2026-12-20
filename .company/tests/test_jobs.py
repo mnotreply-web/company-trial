@@ -157,5 +157,12 @@ class CompanyOrProjectJob(unittest.TestCase):
                 self.assertIn(s, p.lower() if s != "never push to `main`" else p, (t, s))
 
 
+class CompanyMapLine(unittest.TestCase):
+    def test_company_prompt_names_the_map_rule(self):
+        c = team_lead.HOW["company"]
+        self.assertIn("docs/architecture.md", c)
+        self.assertRegex(c, r"`\.company/team_lead\.py` or `\.company/gate\.py` must update `docs/architecture\.md` in the same branch")
+
+
 if __name__ == "__main__":
     unittest.main()

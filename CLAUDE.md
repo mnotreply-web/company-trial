@@ -18,5 +18,5 @@ Then read, in this order:
 
 ## Projects
 Each project is a folder with `.d/bin/cli`, `AGENTS.md` and `.company-map` (the project contract in `.company/README.md`). Add one with `python3 .company/tools/init.py --project <folder>`.
-- `app/`: `python3 -m wordcount [FILE]`, a stdlib-only word counter (`lines words chars`, like `wc`). Tests: `app/tests/`.
+(none yet)
 

@@ -1,5 +1,6 @@
 """Plug-and-play install (.company/tools/init.py, .company/templates/): copying .company/ into a fresh repo, then
-init.py, is all it takes. Real git in temp dirs, a local bare repo as origin, a fake GitHub API; no network, no Docker.
+init.py, is all it takes. Real git in temp dirs, a local bare repo as origin, a fake GitHub API and a fake `docker`;
+no network, no Docker (the template against real Docker: test_project_template.py).
 Run: python3 -m unittest discover -s .company/tests"""
 import importlib.util, io, os, shutil, stat, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stdout
@@ -70,10 +71,31 @@ PASSING = "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self)
 FAILING = "import unittest\n\nclass U(unittest.TestCase):\n    def test_broken(self): self.assertEqual(1 + 1, 3)\n"
 
 
+NODOCKER = os.path.join(COMPANY_DIR, "tests", "fixtures", "nodocker-project")   # the old no-Docker template
+TEMPLATE = os.path.join(COMPANY_DIR, "templates", "project")
+
+
+def nodocker_project(r, project="app"):
+    """A hand-written project with no Docker (its cli runs TEST on the host), copied into the repo."""
+    shutil.copytree(NODOCKER, r.path(project))
+
+
+def fake_docker(test, rc):
+    """A PATH whose `docker` exits with rc (0: `docker info` works), ahead of the current PATH."""
+    d = tempfile.mkdtemp(prefix="fakedocker-"); test.addCleanup(shutil.rmtree, d, True)
+    with open(os.path.join(d, "docker"), "w") as f: f.write("#!/bin/sh\nexit %d\n" % rc)
+    os.chmod(os.path.join(d, "docker"), 0o755)
+    return d + os.pathsep + os.environ.get("PATH", "")
+
+
+def template_files():
+    return sorted(os.path.relpath(os.path.join(b, f), TEMPLATE) for b, _, fs in os.walk(TEMPLATE) for f in fs)
+
+
 def set_test(r, project="app"):
     r.write(project + "/tests/test_app.py", PASSING)
     p = r.path(project, ".d", "project.env")
-    text = open(p).read().replace("TEST='", "#TEST='", 1)
+    with open(p) as f: text = f.read().replace("TEST='", "#TEST='", 1)
     with open(p, "w") as f: f.write(text + "TEST='python3 -m unittest discover -s tests'\n")
 
 
@@ -163,10 +185,34 @@ class AddProject(unittest.TestCase):
         r = Repo(self)
         p = r.init("--project", "app")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        for f in (".d/bin/cli", ".d/project.env", "AGENTS.md", ".company-map", ".gitignore"):
-            self.assertTrue(os.path.isfile(r.path("app", f)), f)
+        files = template_files()
+        for f in (".d/bin/cli", ".d/project.env", ".d/Dockerfile", ".d/compose.yaml", "AGENTS.md", ".company-map",
+                  ".gitignore"):
+            self.assertIn(f, files)
+        for f in files: self.assertTrue(os.path.isfile(r.path("app", f)), f)
         self.assertTrue(os.stat(r.path("app", ".d", "bin", "cli")).st_mode & stat.S_IXUSR)
-        self.assertIn("TEST=", r.read("app", ".d", "project.env"))
+        env_file = r.read("app", ".d", "project.env")
+        for k in ("TEST=", "LINT=", "BASE_IMAGE='python:3.12-slim'"): self.assertIn(k, env_file)
+        self.assertNotIn("BUILD=", env_file)
+        self.assertIn("first `implement:` issue can do these steps", p.stdout)
+
+    def test_template_keeps_the_concepts(self):
+        df = open(os.path.join(TEMPLATE, ".d", "Dockerfile")).read()
+        self.assertLess(df.index("ARG BASE_IMAGE"), df.index("FROM "))
+        self.assertNotIn("--platform", df)
+        compose = open(os.path.join(TEMPLATE, ".d", "compose.yaml")).read()
+        self.assertIn("image: localhost/${COMPOSE_PROJECT_NAME", compose)          # its own tag, never the base
+        self.assertNotIn("image: ${BASE_IMAGE", compose)
+        self.assertIn('user: "${CONTAINER_USER:?}"', compose)
+        self.assertIn("BASE_IMAGE", compose[compose.index("args"):])
+        self.assertIn("./mnt/state:/state", compose)
+        self.assertNotIn("platform", compose)
+        ignored = open(os.path.join(TEMPLATE, ".gitignore")).read().split()
+        for g in (".a/", ".d/mnt/", ".d/tmp/"): self.assertIn(g, ignored)
+        self.assertIn(".company/README.md", open(os.path.join(TEMPLATE, "AGENTS.md")).read())
+        cli = open(os.path.join(TEMPLATE, ".d", "bin", "cli")).read()
+        for v in ("COMPOSE_PROJECT_NAME", "BASE_IMAGE", "CONTAINER_USER"): self.assertRegex(cli, r"\nexport [^\n]*\b%s\b" % v)
+        self.assertLessEqual(len(cli.splitlines()), 280)
 
     def test_cli_executable_even_if_the_copy_lost_the_bit(self):
         r = Repo(self)
@@ -181,17 +227,46 @@ class AddProject(unittest.TestCase):
         self.assertEqual(r.read("app", "AGENTS.md"), "mine\n")
         self.assertTrue(os.path.isfile(r.path("app", ".d", "bin", "cli")))
 
+    def test_an_existing_project_is_refused(self):
+        r = Repo(self)
+        nodocker_project(r)
+        p = r.init("--project", "app")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("already a project", p.stderr)
+        self.assertNotIn("another project", p.stderr)          # the duplicate-name check skips the folder itself
+        for f in (".d/Dockerfile", ".d/compose.yaml"): self.assertFalse(os.path.exists(r.path("app", f)), f)
+
     def test_project_outside_the_repo_is_refused(self):
         r = Repo(self)
         p = r.init("--project", "../elsewhere")
         self.assertNotEqual(p.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(r.root, "elsewhere")))
 
-    def test_unset_test_fails_verify(self):
+    def test_bad_folder_names_are_refused(self):
+        r = Repo(self)
+        for bad in (".", "App", "my app", "a.b", "-x", "_x", "tools/My_App"):
+            p = r.init("--project=" + bad)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("refused", p.stderr, bad)
+        self.assertFalse(os.path.exists(r.path(".d")))
+        self.assertFalse(os.path.exists(r.path("tools")))
+
+    def test_a_folder_name_another_project_uses_is_refused(self):
+        r = Repo(self)
+        self.assertEqual(r.init("--project", "web/app").returncode, 0)
+        p = r.init("--project", "api/app")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("another project", p.stderr)
+        self.assertIn("web/app", p.stderr)
+        self.assertFalse(os.path.exists(r.path("api")))
+        self.assertEqual(r.init("--project", "api/app2").returncode, 0)
+
+    def test_unset_test_fails_verify_before_docker(self):
         r = Repo(self)
         r.init("--project", "app")
-        p = r.cli("app", "verify")
+        p = r.cli("app", "verify", PATH=fake_docker(self, 1))
         self.assertNotEqual(p.returncode, 0)
+        self.assertIn("TEST is not set", p.stdout + p.stderr)
         self.assertIn("verify: FAIL", p.stdout)
 
     def test_template_cli_help_lists_the_contract(self):
@@ -199,6 +274,14 @@ class AddProject(unittest.TestCase):
         r.init("--project", "app")
         out = r.cli("app", "help").stdout
         for c in ("help", "status", "test", "lint", "verify", "agent-task", "cleanup-hard"): self.assertIn(c, out)
+        self.assertNotIn("shell", out)
+
+    def test_template_cli_refuses_a_bad_task_name(self):
+        r = Repo(self)
+        r.init("--project", "app")
+        p = r.cli("app", "agent-task", "Bad.Name")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Next:", p.stderr)
 
     def test_template_cli_passes_shellcheck(self):
         if not shutil.which("shellcheck"): self.skipTest("shellcheck not installed")
@@ -256,6 +339,24 @@ class GitHub(unittest.TestCase):
         self.assertEqual(fake.posts, [])
         self.assertIn("label for-human", out); self.assertIn("issue labelled cto-log", out)
 
+    def test_check_retries_once_when_the_issue_list_lags(self):
+        """Right after init.py the issues exist but GitHub's list can lag a few seconds: one retry after a wait."""
+        fake = FakeAPI(labels=LABELS, issues=[{"cto-log"}, {"lessons"}])
+        orig, lagged, waits = fake.__call__, [], []
+        def lagging(path, method="GET", body=None, token=None):
+            if "labels=cto-log" in path and not lagged: lagged.append(path); return 200, []
+            return orig(path, method, body, token)
+        with mock.patch.object(init.time, "sleep", waits.append):
+            ok, out = self.run_setup(lagging, check_only=True)
+        self.assertTrue(ok, out)
+        self.assertEqual(waits, [init.LIST_LAG]); self.assertNotIn("MISSING", out)
+
+    def test_check_still_reports_an_issue_that_is_really_missing(self):
+        fake = FakeAPI(labels=LABELS, issues=[{"lessons"}])
+        with mock.patch.object(init.time, "sleep", lambda s: None):
+            ok, out = self.run_setup(fake, check_only=True)
+        self.assertFalse(ok); self.assertIn("MISSING  open issue labelled cto-log", out)
+
     def test_unreadable_repo_fails(self):
         fake = FakeAPI(status=401)
         self.assertFalse(self.run_setup(fake)[0])
@@ -288,9 +389,12 @@ class GitHub(unittest.TestCase):
 
 
 class Check(unittest.TestCase):
-    def ready(self):
+    def ready(self, docker=False):
         r = Repo(self)
-        r.init("--no-github"); r.init("--project", "app"); set_test(r)
+        r.init("--no-github")
+        if docker: r.init("--project", "app")
+        else: nodocker_project(r)
+        set_test(r)
         return r
 
     def check(self, r, **e):
@@ -338,6 +442,17 @@ class Check(unittest.TestCase):
         r = self.ready(); os.remove(r.path("app", "AGENTS.md"))
         self.assertBroken(self.check(r), "app/AGENTS.md")
 
+    def test_docker_project_passes_when_docker_info_works(self):
+        p = self.check(self.ready(docker=True), PATH=fake_docker(self, 0))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("ok       docker info", p.stdout)
+
+    def test_docker_project_fails_when_docker_info_fails(self):
+        self.assertBroken(self.check(self.ready(docker=True), PATH=fake_docker(self, 1)), "docker info")
+
+    def test_docker_project_fails_without_docker(self):
+        self.assertBroken(self.check(self.ready(docker=True), PATH=path_without_docker(self)), "docker info")
+
     def test_claude_and_docker_are_only_warnings(self):
         r = self.ready()
         bare = os.path.join(r.root, "bin")
@@ -364,15 +479,50 @@ def path_without_docker(test):
 class EndToEnd(unittest.TestCase):
     """Copy only .company/ into a fresh repo, install, add a project, and run it through the real gate with no
     docker on PATH."""
-    def test_fresh_repo_to_gate_pass_and_fail(self):
+    def install(self):
         r = Repo(self)
         for args in (["--no-github"], ["--project", "app"]):
             p = r.init(*args); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return r
+
+    def feature(self, r):
+        """Branch `feature` with a passing commit and a failing one; returns their SHAs (back on main)."""
+        r.git("checkout", "-qb", "feature")
+        r.write("app/tests/test_more.py", PASSING.replace("class T", "class More"))
+        good = r.commit("more tests")
+        r.write("app/tests/test_broken.py", FAILING)
+        bad = r.commit("a failing test")
+        r.git("checkout", "-q", "main")
+        return good, bad
+
+    def assertClean(self, r):
+        self.assertEqual(len(r.git("worktree", "list").splitlines()), 1, r.git("worktree", "list"))
+        self.assertEqual(r.git("branch", "--list", "gate-*"), "")
+        self.assertEqual(r.git("status", "--porcelain"), "")
+
+    def test_fresh_repo_template_project_without_docker_could_not_run(self):
+        r = self.install()
+        set_test(r)
+        r.commit("install the company")
+        r.git("push", "-q", "origin", "main"); r.git("fetch", "-q", "origin")
+        good, _ = self.feature(r)
+        gate = load(r.path(".company", "gate.py"), "company_gate_e2e_docker")
+        with mock.patch.dict(os.environ, dict(GIT_ENV, PATH=path_without_docker(self))):
+            res = gate.run_gate(r.repo, 1, good, limit=300)
+        self.assertEqual(res.verdict, gate.COULD_NOT_RUN, res.text())
+        self.assertIn("docker info failed", res.why)
+        self.assertIn("No such file", res.why)
+        self.assertClean(r)
+
+    def test_no_docker_project_through_the_gate_pass_and_fail(self):
+        r = Repo(self)
+        p = r.init("--no-github"); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        nodocker_project(r)
         set_test(r)
         r.commit("install the company")
         r.git("push", "-q", "origin", "main"); r.git("fetch", "-q", "origin")
 
-        p = r.init("--check", MAILBOX_REPO="acme/widgets")
+        p = r.init("--check", MAILBOX_REPO="acme/widgets", PATH=path_without_docker(self))
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertIn("skipped", p.stdout)
 
@@ -388,19 +538,13 @@ class EndToEnd(unittest.TestCase):
         p = r.cli("app", "cleanup-hard", cwd=r.path("app", ".a", "t1")); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         r.cli("app", "agent-task", "t2")
         p = r.cli("app", "cleanup-hard"); self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(len(r.git("worktree", "list").splitlines()), 1, r.git("worktree", "list"))
         self.assertEqual(os.listdir(r.path("app", ".a", ".wt")) if os.path.isdir(r.path("app", ".a", ".wt")) else [], [])
         self.assertFalse(os.path.lexists(r.path("app", ".a", "t1")))
-        self.assertEqual(r.git("status", "--porcelain"), "")
+        self.assertClean(r)
 
         # a feature branch through the real gate (the copy's gate.py, like the Team Lead loads main's), no docker
         gate = load(r.path(".company", "gate.py"), "company_gate_e2e")
-        r.git("checkout", "-qb", "feature")
-        r.write("app/tests/test_more.py", PASSING.replace("class T", "class More"))
-        good = r.commit("more tests")
-        r.write("app/tests/test_broken.py", FAILING)
-        bad = r.commit("a failing test")
-        r.git("checkout", "-q", "main")
+        good, bad = self.feature(r)
         with mock.patch.dict(os.environ, dict(GIT_ENV, PATH=path_without_docker(self))):
             res = gate.run_gate(r.repo, 1, good, limit=300)
             self.assertEqual(res.verdict, gate.PASS, res.text())
@@ -410,9 +554,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("verify", res.failed.cmd)
         self.assertIn("test_broken", res.text())
         self.assertNotIn("docker", res.text())
-        self.assertEqual(len(r.git("worktree", "list").splitlines()), 1, r.git("worktree", "list"))
-        self.assertEqual(r.git("branch", "--list", "gate-*"), "")
-        self.assertEqual(r.git("status", "--porcelain"), "")
+        self.assertClean(r)
 
 
 if __name__ == "__main__":

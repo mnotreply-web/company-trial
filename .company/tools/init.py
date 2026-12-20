@@ -8,7 +8,7 @@
 It always works on the repo that holds this `.company/` (wherever it is started from) and never overwrites a file.
 GitHub setup (labels, the CTO log and lessons inbox issues) needs GH_TOKEN; it is skipped without it. Stdlib only.
 """
-import argparse, json, os, re, shutil, stat, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import argparse, json, os, re, shutil, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 COMPANY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(COMPANY_DIR)                       # the repo root: .company/ lives there
@@ -33,7 +33,11 @@ ISSUES = {  # label -> (title, body); each is also labelled for-human so the Tea
                 "comment here at once: what happened + a one-line rule. At session end the CTO moves them into `NOTEBOOK.md`, "
                 "merging duplicates, then empties this inbox. Not a job (`for-human`)."),
 }
+LIST_LAG = 5     # seconds: GitHub's issue list can lag just-created issues; --check looks once more after this
 CONTRACT = ("agent-task", "verify", "cleanup-hard")   # what the Team Lead and the gate call on a project's cli
+# A project's folder name names its Compose project (the gate uses only the folder name): the cli's agent-task rule.
+NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+DOCKER_FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml", "Dockerfile")  # as gate.py
 
 
 def git(*a):
@@ -106,7 +110,10 @@ def github_setup(repo, token, check_only=False):
         st, _ = api("/repos/%s/labels" % repo, "POST", {"name": name, "color": color, "description": desc}, token)
         say("created" if st == 201 else "FAIL", "label %s" % name); ok &= st == 201
     for lab, (title, body) in ISSUES.items():
-        st, found = api("/repos/%s/issues?state=open&labels=%s&per_page=1" % (repo, urllib.parse.quote(lab)), token=token)
+        q = "/repos/%s/issues?state=open&labels=%s&per_page=1" % (repo, urllib.parse.quote(lab))
+        st, found = api(q, token=token)
+        if st == 200 and not found and check_only:          # e.g. --check right after init.py created it
+            time.sleep(LIST_LAG); st, found = api(q, token=token)
         if st != 200:
             say("FAIL", "can't list issues labelled %s (HTTP %s)" % (lab, st)); ok = False; continue
         if found: say("ok", "open issue labelled %s: #%d" % (lab, found[0]["number"])); continue
@@ -145,7 +152,18 @@ def add_project(d, cwd):
     if d == ".." or d.startswith(".." + os.sep) or d.split(os.sep)[0] in (".git", ".company", ".a"):
         print("refused: the project folder must be inside the repo (not .git, .company or .a): %s" % d, file=sys.stderr)
         return 2
-    d = "" if d == "." else d
+    if d == ".":
+        print("refused: a project needs its own folder, not the repo root", file=sys.stderr); return 2
+    name = os.path.basename(d)
+    if not NAME.match(name):
+        print("refused: the folder name names the project's Docker project, so it must match %s: %s"
+              % (NAME.pattern, name), file=sys.stderr); return 2
+    if os.path.lexists(os.path.join(d, ".d", "bin", "cli")):
+        print("refused: %s is already a project (it has .d/bin/cli); nothing copied" % d, file=sys.stderr); return 2
+    same = [p for p in projects() if p != d and os.path.basename(p) == name]
+    if same:
+        print("refused: another project already uses the folder name %s (%s); the gate names Docker projects by "
+              "folder name only" % (name, ", ".join(same)), file=sys.stderr); return 2
     src = os.path.join(TEMPLATES, "project")
     for base, _, files in os.walk(src):
         for f in sorted(files):
@@ -157,8 +175,9 @@ def add_project(d, cwd):
             say("created", dst)
     cli = os.path.join(d, ".d", "bin", "cli")
     os.chmod(cli, os.stat(cli).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    print("next: set TEST (and LINT, BUILD) in %s, run .d/bin/cli verify from %s, list the project in CLAUDE.md "
-          "and docs/architecture.md" % (os.path.join(d, ".d", "project.env"), d or "."))
+    print("next: set TEST (and LINT, BASE_IMAGE) in %s and the toolchain in %s, run .d/bin/cli verify from %s, list "
+          "the project in CLAUDE.md and docs/architecture.md (the project's first `implement:` issue can do these steps)"
+          % (os.path.join(d, ".d", "project.env"), os.path.join(d, ".d", "Dockerfile"), d))
     return 0
 
 
@@ -184,6 +203,11 @@ def check(args):
     want(shutil.which("docker"), "docker on PATH (needed only by projects with .d/compose.yaml or .d/Dockerfile)")
     ps = projects()
     want(ps, "projects: %s" % (", ".join(p or "." for p in ps) or "none"), "python3 .company/tools/init.py --project <folder>")
+    dockers = [p or "." for p in ps if any(os.path.isfile(os.path.join(p, ".d", f)) for f in DOCKER_FILES)]
+    if dockers:
+        try: rc = subprocess.run(["docker", "info"], capture_output=True, timeout=60).returncode
+        except (OSError, subprocess.TimeoutExpired): rc = None
+        need(rc == 0, "docker info (Docker projects: %s)" % ", ".join(dockers), "install or start Docker")
     for p in ps:
         cli = os.path.join(p, ".d", "bin", "cli")
         need(os.access(cli, os.X_OK), "%s is executable" % cli, "chmod +x " + cli)
